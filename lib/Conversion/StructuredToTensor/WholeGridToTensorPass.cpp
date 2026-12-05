@@ -26,6 +26,7 @@
 #include "mlir/IR/Operation.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassRegistry.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/STLExtras.h"
 
@@ -494,6 +495,207 @@ static void rewrite(RecoveryPlan plan) {
   plan.forall->erase();
 }
 
+
+// Lift a full-cover one-dimensional pointwise DAG from tiled forall to
+// whole tensors. Only identity-indexed, destination-independent FP ops
+// and exact same-offset input slices are accepted. No kernel-name matching.
+static bool isPointwiseGeneric(linalg::GenericOp generic, int64_t tile) {
+  if (generic->getNumResults() != 1 || generic.getNumDpsInits() != 1 ||
+      generic.getNumLoops() != 1 || generic.getNumParallelLoops() != 1 ||
+      generic.getNumDpsInputs() < 1 || generic.getNumDpsInputs() > 2)
+    return false;
+  for (AffineMap map : generic.getIndexingMapsArray())
+    if (!map.isIdentity() || map.getNumDims() != 1)
+      return false;
+  for (Value v : generic->getOperands()) {
+    auto ty = dyn_cast<RankedTensorType>(v.getType());
+    if (!ty || ty.getRank() != 1 || ty.getDimSize(0) != tile ||
+        ty.getEncoding() || !isa<FloatType>(ty.getElementType()))
+      return false;
+  }
+  auto result = dyn_cast<RankedTensorType>(generic->getResult(0).getType());
+  if (!result || result != generic->getOperand(generic.getNumDpsInputs()).getType())
+    return false;
+  if (!llvm::hasSingleElement(generic->getRegion(0)))
+    return false;
+  Block &body = generic->getRegion(0).front();
+  if (body.getNumArguments() != generic->getNumOperands() ||
+      std::distance(body.begin(), body.end()) != 2 ||
+      !body.getArguments().back().use_empty())
+    return false;
+  Operation &scalar = body.front();
+  StringRef name = scalar.getName().getStringRef();
+  bool unary = name == "arith.extf" || name == "arith.truncf" ||
+               name == "arith.negf" || name == "math.exp";
+  bool binary = name == "arith.addf" || name == "arith.subf" ||
+                name == "arith.mulf" || name == "arith.divf";
+  if ((!unary && !binary) || scalar.getNumOperands() != (unary ? 1u : 2u) ||
+      scalar.getNumResults() != 1 || scalar.getNumRegions() != 0)
+    return false;
+  for (Value operand : scalar.getOperands()) {
+    auto arg = dyn_cast<BlockArgument>(operand);
+    if (!arg || arg.getOwner() != &body ||
+        arg.getArgNumber() >= generic.getNumDpsInputs())
+      return false;
+  }
+  auto yield = dyn_cast<linalg::YieldOp>(body.getTerminator());
+  return yield && yield->getNumOperands() == 1 &&
+         yield->getOperand(0) == scalar.getResult(0);
+}
+
+static bool recoverPointwise(scf::ForallOp forall) {
+  if (forall.getRank() != 1 || forall->getNumResults() != 1 ||
+      forall.getOutputs().size() != 1 || forall.getBody()->getNumArguments() != 2 ||
+      forall.getStaticLowerBound().size() != 1 ||
+      forall.getStaticUpperBound().size() != 1 ||
+      forall.getStaticStep().size() != 1 ||
+      forall.getStaticLowerBound()[0] != 0 || forall.getStaticStep()[0] != 1)
+    return false;
+  auto fullTy = dyn_cast<RankedTensorType>(forall.getResult(0).getType());
+  if (!fullTy || fullTy.getRank() != 1 || !fullTy.hasStaticShape() ||
+      fullTy.getEncoding() || fullTy != forall.getOutputs().front().getType())
+    return false;
+  auto term = dyn_cast<scf::InParallelOp>(forall.getBody()->getTerminator());
+  if (!term || !llvm::hasSingleElement(term->getRegion(0)))
+    return false;
+  Block &parallel = term->getRegion(0).front();
+  if (std::distance(parallel.begin(), parallel.end()) != 1)
+    return false;
+  auto insert = dyn_cast<tensor::ParallelInsertSliceOp>(&parallel.front());
+  if (!insert || insert.getDest() != forall.getBody()->getArgument(1))
+    return false;
+  auto tileTy = dyn_cast<RankedTensorType>(insert.getSource().getType());
+  if (!tileTy || tileTy.getRank() != 1 || !tileTy.hasStaticShape() ||
+      tileTy.getEncoding() || tileTy.getElementType() != fullTy.getElementType())
+    return false;
+  int64_t tile = tileTy.getDimSize(0), total = fullTy.getDimSize(0);
+  int64_t grid = forall.getStaticUpperBound()[0];
+  if (tile <= 0 || total <= 0 || grid <= 0 ||
+      total > std::numeric_limits<int32_t>::max() ||
+      total % tile || total / tile != grid)
+    return false;
+  auto offsets = insert.getMixedOffsets();
+  auto sizes = insert.getMixedSizes();
+  auto strides = insert.getMixedStrides();
+  if (offsets.size() != 1 || sizes.size() != 1 || strides.size() != 1 ||
+      staticInt(sizes[0]) != tile || staticInt(strides[0]) != 1)
+    return false;
+  Value offset = dyn_cast<Value>(offsets[0]);
+  // Require exactly index_cast(muli(index_cast(pid), tile)) with i32
+  // intermediates. The full-cover bound above rules out signed overflow.
+  if (!offset)
+    return false;
+  auto offsetCast = offset.getDefiningOp<arith::IndexCastOp>();
+  if (!offsetCast || !offset.getType().isIndex() ||
+      !offsetCast->getOperand(0).getType().isInteger(32))
+    return false;
+  auto mul = offsetCast->getOperand(0).getDefiningOp<arith::MulIOp>();
+  if (!mul)
+    return false;
+  Value iv = forall.getBody()->getArgument(0);
+  auto matchOffset = [&](Value pid, Value factor) {
+    auto pidCast = pid.getDefiningOp<arith::IndexCastOp>();
+    auto c = factor.getDefiningOp<arith::ConstantOp>();
+    auto a = c ? dyn_cast<IntegerAttr>(c.getValue()) : IntegerAttr();
+    return pidCast && pidCast->getOperand(0) == iv && a && a.getInt() == tile;
+  };
+  if (!matchOffset(mul->getOperand(0), mul->getOperand(1)) &&
+      !matchOffset(mul->getOperand(1), mul->getOperand(0)))
+    return false;
+  auto func = forall->getParentOfType<func::FuncOp>();
+  if (!func || !llvm::hasSingleElement(func.getBody()) ||
+      forall->getBlock() != &func.getBody().front())
+    return false;
+  // No other effects or unrecognized nested operations may be discarded.
+  for (Operation &op : *forall.getBody()) {
+    if (auto g = dyn_cast<linalg::GenericOp>(&op)) {
+      if (!isPointwiseGeneric(g, tile))
+        return false;
+      continue;
+    }
+    if (!isa<scf::InParallelOp, arith::IndexCastOp, arith::MulIOp,
+             tensor::EmptyOp, tensor::ExtractSliceOp>(&op))
+      return false;
+  }
+  // Preflight the entire result DAG before mutating IR. Store its topological
+  // order; shared operands are lifted once. No reads from shared_out block args.
+  llvm::DenseMap<Value, Value> lifted;
+  SmallVector<Operation *> order;
+  auto visit = [&](auto &&self, Value v) -> bool {
+    if (lifted.count(v))
+      return true;
+    auto ty = dyn_cast<RankedTensorType>(v.getType());
+    if (!ty || ty.getRank() != 1 || ty.getDimSize(0) != tile ||
+        ty.getEncoding() || !isa<FloatType>(ty.getElementType()))
+      return false;
+    Operation *op = v.getDefiningOp();
+    if (!op || op->getNumResults() != 1)
+      return false;
+    if (auto slice = dyn_cast<tensor::ExtractSliceOp>(op)) {
+      auto src = dyn_cast<BlockArgument>(slice.getSource());
+      auto srcTy = dyn_cast<RankedTensorType>(slice.getSource().getType());
+      if (op->getBlock() != forall.getBody() || !src ||
+          src.getOwner() != &func.getBody().front() || !srcTy ||
+          srcTy.getRank() != 1 || srcTy.getDimSize(0) != total ||
+          srcTy.getEncoding() || srcTy.getElementType() != ty.getElementType() ||
+          slice.getMixedOffsets().size() != 1 ||
+          slice.getMixedSizes().size() != 1 || slice.getMixedStrides().size() != 1 ||
+          dyn_cast<Value>(slice.getMixedOffsets()[0]) != offset ||
+          staticInt(slice.getMixedSizes()[0]) != tile ||
+          staticInt(slice.getMixedStrides()[0]) != 1)
+        return false;
+    } else if (auto fill = dyn_cast<linalg::FillOp>(op)) {
+      if (op->getBlock() != &func.getBody().front() || op->getNumOperands() != 2 ||
+          !op->getOperand(0).getDefiningOp<arith::ConstantOp>() ||
+          !isa<FloatType>(op->getOperand(0).getType()) ||
+          !op->getOperand(1).getDefiningOp<tensor::EmptyOp>())
+        return false;
+    } else if (auto generic = dyn_cast<linalg::GenericOp>(op)) {
+      if (op->getBlock() != forall.getBody() || !isPointwiseGeneric(generic, tile))
+        return false;
+      for (unsigned i = 0; i < generic.getNumDpsInputs(); ++i)
+        if (!self(self, op->getOperand(i)))
+          return false;
+    } else {
+      return false;
+    }
+    lifted.try_emplace(v, Value());
+    order.push_back(op);
+    return true;
+  };
+  if (!visit(visit, insert.getSource()))
+    return false;
+  OpBuilder builder(forall);
+  for (Operation *op : order) {
+    Value old = op->getResult(0);
+    auto ty = mlir::cast<RankedTensorType>(old.getType());
+    if (auto slice = dyn_cast<tensor::ExtractSliceOp>(op)) {
+      lifted[old] = slice.getSource();
+      continue;
+    }
+    auto wide = RankedTensorType::get({total}, ty.getElementType());
+    Value init = tensor::EmptyOp::create(builder, op->getLoc(),
+                                          ArrayRef<int64_t>{total},
+                                          ty.getElementType()).getResult();
+    SmallVector<Value> operands;
+    if (isa<linalg::FillOp>(op)) {
+      operands.push_back(op->getOperand(0));
+    } else {
+      auto generic = mlir::cast<linalg::GenericOp>(op);
+      for (unsigned i = 0; i < generic.getNumDpsInputs(); ++i)
+        operands.push_back(lifted.lookup(op->getOperand(i)));
+    }
+    operands.push_back(init);
+    Operation *copy = builder.clone(*op);
+    copy->setOperands(operands);
+    copy->getResult(0).setType(wide);
+    lifted[old] = copy->getResult(0);
+  }
+  forall.getResult(0).replaceAllUsesWith(lifted.lookup(insert.getSource()));
+  forall->erase();
+  return true;
+}
+
 class WholeGridToTensorPass final
     : public PassWrapper<WholeGridToTensorPass, OperationPass<ModuleOp>> {
 public:
@@ -517,6 +719,8 @@ public:
     for (auto forall : worklist) {
       if (auto plan = analyze(forall))
         rewrite(*plan);
+      else
+        recoverPointwise(forall);
     }
   }
 };

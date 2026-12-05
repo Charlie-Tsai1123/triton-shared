@@ -5,3 +5,9 @@ build/*
 .vscode/*
 /python/examples/test_core.py
 /python/examples/test_annotations.py
+
+# Local experimental source backups
+*.bak
+*.bak-*
+*.v4a-working
+*.before_*

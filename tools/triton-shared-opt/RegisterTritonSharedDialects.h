@@ -27,6 +27,11 @@
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h"
 
+#include "triton-shared/Conversion/StructuredToTensor/ArgToTensor.h"
+#include "triton-shared/Conversion/StructuredToTensor/UnstructuredToTensor.h"
+#include "triton-shared/Conversion/StructuredToTensor/UnstructuredToTensorGenerate.h"
+#include "triton-shared/Conversion/StructuredToTensor/UnstructuredToTFL.h"
+#include "triton-shared/Conversion/StructuredToTensor/WholeGridToTensor.h"
 #include "triton-shared/Conversion/StructuredToMemref/Passes.h"
 #include "triton-shared/Conversion/TensorGatherToLinalg/Passes.h"
 #include "triton-shared/Conversion/TritonArithToLinalg/Passes.h"
@@ -42,18 +47,26 @@
 
 #include "mlir/InitAllPasses.h"
 
+#include "triton-shared/Conversion/StructuredToTensor/Passes.h"
+
 inline void registerTritonSharedDialects(mlir::DialectRegistry &registry) {
   mlir::registerAllPasses();
   mlir::registerLinalgPasses();
   mlir::triton::registerTritonPasses();
   mlir::triton::registerTritonToLinalgExperimentalPasses();
   mlir::triton::registerTritonToStructuredPass();
+  mlir::triton::registerArgToTensorPass();
+  mlir::triton::registerUnstructuredToTensorPass();
+  mlir::triton::registerUnstructuredToTensorGeneratePass();
+  mlir::triton::registerUnstructuredToTFLPass();
+  mlir::triton::registerWholeGridToTensorPass();
   mlir::triton::registerTritonPtrToMemref();
   mlir::triton::registerUnstructuredToMemref();
   mlir::triton::registerTritonToUnstructuredPasses();
   mlir::triton::registerTritonArithToLinalgPasses();
   mlir::triton::registerTensorGatherToLinalgPasses();
   mlir::triton::registerStructuredToMemrefPasses();
+  mlir::triton::registerStructuredToTensorPasses();
   mlir::triton::registerAddLLVMDebugInfoPass();
 
   // TODO: register Triton & TritonGPU passes

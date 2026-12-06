@@ -1229,12 +1229,19 @@ public:
             if (load->getBlock() != &entry || !load->isBeforeInBlock(plannedStores[i].getOperation()))
               supported = false;
         }
-        // No unresolved pointer users, nested/unknown memory operations,
-        // or cross-row reads through a written argument in this prototype.
-        for (BlockArgument arg : entry.getArguments())
-          if (isa<triton::PointerType>(arg.getType()))
-            for (Operation *user : arg.getUsers())
-              if (!isa<tts::MakeTensorPtrOp>(user)) supported = false;
+        // Allow read-only gathers from a distinct input argument under the
+        // existing disjoint-buffer contract. Do not allow gathers from any
+        // written argument or unknown pointer users.
+        for (BlockArgument arg : entry.getArguments()) {
+          if (!isa<triton::PointerType>(arg.getType())) continue;
+          for (Operation *user : arg.getUsers()) {
+            if (isa<tts::MakeTensorPtrOp>(user)) continue;
+            auto gather = dyn_cast<tts::GatherOp>(user);
+            if (!gather || gather.getPtr() != arg ||
+                llvm::is_contained(outputArgs, arg.getArgNumber()))
+              supported = false;
+          }
+        }
         for (const auto &a : accesses)
           if (!a.maskedRowTile ||
               (llvm::is_contained(outputArgs, a.argNo) &&
@@ -1242,6 +1249,36 @@ public:
             supported = false;
         func.walk([&](Operation *op) {
           StringRef n = op->getName().getStringRef();
+          // Keep gathers and assertions in program order. The subsequent
+          // UnstructuredToTensor pass checks the gather shape/mask and
+          // read-only parent before eliminating its pointer.
+          if (auto gather = dyn_cast<tts::GatherOp>(op)) {
+            auto base = dyn_cast<BlockArgument>(gather.getPtr());
+            if (!base || base.getOwner() != &entry ||
+                llvm::is_contained(outputArgs, base.getArgNumber()) ||
+                gather->getBlock() != &entry) {
+              supported = false;
+              return;
+            }
+            for (auto store : plannedStores)
+              if (!gather->isBeforeInBlock(store.getOperation()))
+                supported = false;
+            return;
+          }
+          // The embedding bounds assertion is inside a resultless
+          // linalg.generic. Preserve it, and reject assertions after stores.
+          if (n == "cf.assert") {
+            Operation *parent = op->getParentOp();
+            if (!parent || parent->getName().getStringRef() != "linalg.generic" ||
+                parent->getBlock() != &entry || parent->getNumResults() != 0) {
+              supported = false;
+              return;
+            }
+            for (auto store : plannedStores)
+              if (!parent->isBeforeInBlock(store.getOperation()))
+                supported = false;
+            return;
+          }
           if (op == func.getOperation() || isa<tts::MakeTensorPtrOp, tts::LoadOp, tts::StoreOp,
                                                  triton::GetProgramIdOp, triton::ReturnOp>(op) ||
               n.starts_with("arith.") || n.starts_with("math.") ||

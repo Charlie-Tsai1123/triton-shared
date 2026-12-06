@@ -845,7 +845,126 @@ struct Analysis {
     return castOp && castOp->getOperand(0) == index->getResult(0) &&
         castOp->getResult(0).getType().isInteger(32) && yielded(body) == castOp->getResult(0);
   }
-  enum class K { Matrix, Weight, Fill, Generic, Reduce, Expand, Broadcast };
+  // Recognize a masked flat embedding read and its exact index assertion.
+  // This is a conditional rewrite: the caller must check all token IDs
+  // against the recorded vocabulary size before invoking the lowered kernel.
+  Operation *embeddingAssert = nullptr, *embeddingAssertGeneric = nullptr;
+  Operation *tokenGather = nullptr, *tableGather = nullptr;
+  Value embeddingIds, embeddingTable;
+  int64_t vocab = 0;
+  static bool splatZero(Value v) {
+    auto c = v.getDefiningOp<arith::ConstantOp>();
+    auto a = c ? dyn_cast<DenseElementsAttr>(c.getValue()) : DenseElementsAttr();
+    if (!a || !a.isSplat()) return false;
+    Attribute x = a.getSplatValue<Attribute>();
+    if (auto f = dyn_cast<FloatAttr>(x))
+      return f.getValue().isZero() && !f.getValue().isNegative();
+    if (auto i = dyn_cast<IntegerAttr>(x)) return i.getValue().isZero();
+    return false;
+  }
+  static Operation *gather0(Value v) {
+    auto *g = def(v, "tensor.gather");
+    if (!g || g->getNumOperands() != 2 || g->getNumResults() != 1) return nullptr;
+    auto dims = g->getAttrOfType<DenseI64ArrayAttr>("gather_dims");
+    return dims && dims.size() == 1 && dims[0] == 0 && !g->hasAttr("unique") ? g : nullptr;
+  }
+  bool entryArg(Value v) {
+    auto arg = dyn_cast<BlockArgument>(v);
+    return arg && arg.getOwner() == entry &&
+      !llvm::any_of(carriedParents, [&](const auto &p) { return p.second == v; });
+  }
+  bool integerTensor(Value v, ArrayRef<int64_t> dims, unsigned bits) {
+    return shape(v, dims) && cast<RankedTensorType>(v.getType()).getElementType().isInteger(bits);
+  }
+  bool matchBound(Value v, Value token, arith::CmpIPredicate predicate, int64_t bound) {
+    auto g = generic(v, 2);
+    if (!scalar(g, "arith.cmpi", {0, 1}, false) || g->getOperand(0) != token ||
+        cast<arith::CmpIOp>(&g->getRegion(0).front().front()).getPredicate() != predicate) return false;
+    Value b = fillScalar(g->getOperand(1));
+    return b && b.getType().isInteger(64) && cst(b, bound);
+  }
+  bool matchEmbedding(Value v, SmallVector<Value> &inputs) {
+    auto func = loop->getParentOfType<func::FuncOp>();
+    if (!func || !func->getAttrOfType<UnitAttr>("tts.assume_disjoint_args") ||
+        !func->getAttrOfType<UnitAttr>("tts.assume_valid_embedding_indices") || embeddingAssert) return false;
+    auto *sel = def(v, "arith.select");
+    if (!sel || !shape(v, {1, tile}) || !mask(sel->getOperand(0)) ||
+        !splatZero(sel->getOperand(2))) return false;
+    Value m = sel->getOperand(0);
+    auto *tg = gather0(sel->getOperand(1));
+    if (!tg || tg->getBlock() != loop.getBody() || !entryArg(tg->getOperand(0))) return false;
+    Value table = tg->getOperand(0);
+    auto tableTy = dyn_cast<RankedTensorType>(table.getType());
+    auto resultTy = cast<RankedTensorType>(v.getType());
+    if (!tableTy || !tableTy.hasStaticShape() || tableTy.getEncoding() || tableTy.getRank() != 1 ||
+        tableTy.getElementType() != resultTy.getElementType() || tableTy.getDimSize(0) <= 0 ||
+        tableTy.getDimSize(0) % width || !integerTensor(tg->getOperand(1), {1, tile, 1}, 64)) return false;
+    int64_t n = tableTy.getDimSize(0) / width;
+    // Ensure all original offset arithmetic (including padded lanes) fits i64.
+    if (tableTy.getDimSize(0) > std::numeric_limits<int64_t>::max() - tile) return false;
+    auto *expand = def(tg->getOperand(1), "tensor.expand_shape");
+    auto *safe = expand ? def(expand->getOperand(0), "arith.select") : nullptr;
+    if (!safe || safe->getOperand(0) != m || !splatZero(safe->getOperand(2)) ||
+        !integerTensor(safe->getResult(0), {1, tile}, 64)) return false;
+    auto add = generic(safe->getOperand(1), 2);
+    if (!scalar(add, "arith.addi", {0, 1}, false)) return false;
+    auto ext = generic(add->getOperand(0), 1);
+    auto andOp = generic(m, 2);
+    auto compare = generic(andOp->getOperand(0), 2);
+    if (!scalar(ext, "arith.extsi", {0}, false) || ext->getOperand(0) != compare->getOperand(0) ||
+        !integerTensor(ext->getOperand(0), {1, tile}, 32) || !integerTensor(ext->getResult(0), {1, tile}, 64)) return false;
+    auto bcast = generic(add->getOperand(1), 1, false);
+    if (!bcast || !integerTensor(bcast->getOperand(0), {1, 1}, 64) ||
+        !integerTensor(bcast->getResult(0), {1, tile}, 64)) return false;
+    auto map = bcast.getIndexingMapsArray().front();
+    auto z = getAffineConstantExpr(0, sel->getContext());
+    Block &bb = bcast->getRegion(0).front();
+    if (map.getNumDims() != 2 || map.getNumSymbols() || map.getNumResults() != 2 ||
+        map.getResult(0) != z || map.getResult(1) != z ||
+        std::distance(bb.begin(), bb.end()) != 1 || yielded(bb) != bb.getArgument(0)) return false;
+    auto mul = generic(bcast->getOperand(0), 2);
+    if (!scalar(mul, "arith.muli", {0, 1}, false)) return false;
+    Value stride = fillScalar(mul->getOperand(1));
+    if (!stride || !stride.getType().isInteger(64) || !cst(stride, width)) return false;
+    Value token = mul->getOperand(0);
+    auto *ig = gather0(token);
+    if (!ig || ig->getBlock() != loop.getBody() || !integerTensor(token, {1, 1}, 64) || !entryArg(ig->getOperand(0)) ||
+        !integerTensor(ig->getOperand(0), {rows}, 64) || !integerTensor(ig->getOperand(1), {1, 1, 1}, 32)) return false;
+    Value pid = fillScalar(ig->getOperand(1));
+    auto *pc = pid ? def(pid, "arith.index_cast") : nullptr;
+    if (!pc || pc->getOperand(0) != iv || !pid.getType().isInteger(32)) return false;
+    // Verify the actual assertion dataflow, not the diagnostic text.
+    Operation *assertion = nullptr, *assertGeneric = nullptr;
+    for (Operation &op : loop.getBody()->without_terminator()) {
+      auto g = dyn_cast<linalg::GenericOp>(&op);
+      if (!g || g->getNumResults() || g.getNumDpsInputs() != 1 || g.getNumDpsInits() ||
+          g.getNumLoops() != 2 || g.getNumParallelLoops() != 2 || !llvm::hasSingleElement(g->getRegion(0))) continue;
+      auto maps = g.getIndexingMapsArray();
+      Block &b = g->getRegion(0).front();
+      if (maps.size() != 1 || !maps[0].isIdentity() || b.getNumArguments() != 1 ||
+          std::distance(b.begin(), b.end()) != 2 || name(&b.front()) != "cf.assert" ||
+          b.front().getNumOperands() != 1 || b.front().getOperand(0) != b.getArgument(0) ||
+          name(b.getTerminator()) != "linalg.yield" || b.getTerminator()->getNumOperands()) continue;
+      auto either = generic(g->getOperand(0), 2);
+      if (!scalar(either, "arith.ori", {0, 1})) continue;
+      Value inactive = fillScalar(either->getOperand(1));
+      auto inactiveRange = inactive ? range(inactive) : std::nullopt;
+      if (!inactiveRange || inactiveRange->lo != 0 || inactiveRange->hi != 0) continue;
+      auto both = generic(either->getOperand(0), 2);
+      if (!scalar(both, "arith.andi", {0, 1}) ||
+          !matchBound(both->getOperand(0), token, arith::CmpIPredicate::sge, 0) ||
+          !matchBound(both->getOperand(1), token, arith::CmpIPredicate::slt, n)) continue;
+      if (assertion || !op.isBeforeInBlock(tg)) return false;
+      assertion = &b.front(); assertGeneric = &op;
+    }
+    if (!assertion) return false;
+    embeddingAssert = assertion; embeddingAssertGeneric = assertGeneric;
+    tokenGather = ig; tableGather = tg;
+    embeddingIds = ig->getOperand(0); embeddingTable = table; vocab = n;
+    inputs = {embeddingTable, embeddingIds};
+    return true;
+  }
+  enum class K { Matrix, Weight, Fill, Generic, Reduce, Expand, Broadcast, Embedding };
   struct Node { K kind; Value old; SmallVector<Value> inputs; SmallVector<int64_t> dims; };
   SmallVector<Node> nodes;
   llvm::DenseMap<Value, unsigned> seen;
@@ -860,7 +979,10 @@ struct Analysis {
     else if (shape(v, {1, 1})) p.dims = {rows, 1};
     else if (shape(v, {1})) p.dims = {rows};
     else return false;
-    if (name(op) == "tensor.generate") {
+    if (name(op) == "arith.select") {
+      if (!matchEmbedding(v, p.inputs)) return false;
+      p.kind = K::Embedding;
+    } else if (name(op) == "tensor.generate") {
       if (!shape(v, {1, tile}) || op->getNumOperands() || !llvm::hasSingleElement(op->getRegion(0))) return false;
       Block &b = op->getRegion(0).front();
       if (b.getNumArguments() != 2) return false;
@@ -1015,11 +1137,16 @@ struct Analysis {
       if (tile > std::numeric_limits<int32_t>::max()) return false;
       results.push_back(result);
     }
+    for (Value result : results)
+      if (!visit(result) || nodes[seen.lookup(result)].dims != SmallVector<int64_t>{rows, width}) return false;
     // Reject any effects or operations outside the supported pure IR subset,
     // including unknown operations nested inside a region.
     bool allowed = true;
     loop->walk([&](Operation *op) {
       StringRef n = name(op);
+      if (op == embeddingAssert || op == embeddingAssertGeneric ||
+          op == tokenGather || op == tableGather) return;
+      if (embeddingAssert && (n == "arith.ori" || n == "arith.extsi")) return;
       if (n.starts_with("linalg.") && n != "linalg.yield" && n != "linalg.index") {
         if (op->getNumResults() == 0 || llvm::any_of(op->getOperands(), [](Value v) { return isa<BaseMemRefType>(v.getType()); })) { allowed = false; return; }
       }
@@ -1034,8 +1161,6 @@ struct Analysis {
       allowed = false;
     });
     if (!allowed) return false;
-    for (Value result : results)
-      if (!visit(result) || nodes[seen.lookup(result)].dims != SmallVector<int64_t>{rows, width}) return false;
     if (!llvm::any_of(nodes, [](const Node &n) { return n.kind == K::Reduce; })) return false;
     OpBuilder builder(loop);
     Location loc = loop.getLoc();
@@ -1045,7 +1170,17 @@ struct Analysis {
       auto oldTy = cast<RankedTensorType>(p.old.getType());
       auto wide = RankedTensorType::get(p.dims, oldTy.getElementType());
       Value newValue;
-      if (p.kind == K::Matrix) {
+      if (p.kind == K::Embedding) {
+        auto tableTy = RankedTensorType::get({vocab, width}, wide.getElementType());
+        auto indexTy = RankedTensorType::get({rows, 1}, builder.getI64Type());
+        Value table = tensor::ExpandShapeOp::create(builder, loc, tableTy, p.inputs[0], groups).getResult();
+        Value ids = tensor::ExpandShapeOp::create(builder, loc, indexTy, p.inputs[1], groups).getResult();
+        OperationState state(loc, "tensor.gather");
+        state.addOperands({table, ids});
+        state.addTypes({wide});
+        state.addAttribute("gather_dims", builder.getDenseI64ArrayAttr({0}));
+        newValue = builder.create(state)->getResult(0);
+      } else if (p.kind == K::Matrix) {
         newValue = tensor::ExpandShapeOp::create(builder, loc, wide, p.inputs[0], groups).getResult();
       } else if (p.kind == K::Expand) {
         newValue = tensor::ExpandShapeOp::create(builder, loc, wide, lifted.lookup(p.inputs[0]), groups).getResult();
@@ -1082,6 +1217,10 @@ struct Analysis {
       auto ty = cast<RankedTensorType>(loop->getResult(i).getType());
       Value flat = tensor::CollapseShapeOp::create(builder, loc, ty, lifted.lookup(results[i]), groups).getResult();
       loop->getResult(i).replaceAllUsesWith(flat);
+    }
+    if (embeddingAssert) {
+      func->setAttr("tts.embedding_index_arg", builder.getI64IntegerAttr(cast<BlockArgument>(embeddingIds).getArgNumber()));
+      func->setAttr("tts.embedding_vocab_size", builder.getI64IntegerAttr(vocab));
     }
     loop->erase();
     return true;

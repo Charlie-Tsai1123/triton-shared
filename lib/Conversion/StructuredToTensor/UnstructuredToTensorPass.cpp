@@ -7,7 +7,8 @@
 //   -> UnstructuredToTensor -> ArgToTensor
 //
 // The pass *only* lowers an unmasked, read-only tts.gather, or a masked
-// tts.gather with an explicit scalar `other`, whose offsets are a ranked
+// tts.gather with an explicit scalar `other` (or a proven all-true row
+// mask), whose offsets are a ranked
 // integer tensor.  Offsets index flat, rank-one parent storage.  It does NOT
 // lower scatter, atomics, multi-base pointers, arbitrary aliasing, or writes
 // to a gather's parent. It performs a full preflight before rewriting any
@@ -35,6 +36,7 @@
 #include "llvm/ADT/STLExtras.h"
 
 #include <optional>
+#include <limits>
 
 using namespace mlir;
 
@@ -52,6 +54,7 @@ struct GatherPlan {
   BlockArgument base;
   RankedTensorType parentType;
   RankedTensorType resultType;
+  bool dropProvenTrueMask = false;
 };
 
 static std::optional<RankedTensorType>
@@ -111,8 +114,53 @@ static bool parentAppearsWritten(func::FuncOp func, BlockArgument base,
   return written;
 }
 
+// Recognize a full-cover row loop, with a mask formed by filling
+// pid < row_count. Only this exact no-default mask can be dropped.
+static std::optional<int64_t> constantInt(Value value) {
+  auto op = value.getDefiningOp<arith::ConstantOp>();
+  if (!op) return std::nullopt;
+  auto attr = dyn_cast<IntegerAttr>(op.getValue());
+  if (!attr || attr.getValue().getBitWidth() > 64) return std::nullopt;
+  return attr.getValue().getSExtValue();
+}
+
+static bool isProvenTrueRowMask(tts::GatherOp gather, scf::ForOp loop) {
+  if (!loop || gather->getBlock() != loop.getBody()) return false;
+  auto lb = constantInt(loop.getLowerBound());
+  auto ub = constantInt(loop.getUpperBound());
+  auto step = constantInt(loop.getStep());
+  if (!lb || !ub || !step || *lb != 0 || *step != 1 ||
+      *ub <= 0 || *ub > std::numeric_limits<int32_t>::max()) return false;
+  auto *fill = gather.getMask().getDefiningOp();
+  if (!fill || fill->getName().getStringRef() != "linalg.fill" ||
+      fill->getNumOperands() != 2 || fill->getNumResults() != 1) return false;
+  auto cmp = fill->getOperand(0).getDefiningOp<arith::CmpIOp>();
+  if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::slt) return false;
+  auto pid = cmp->getOperand(0).getDefiningOp<arith::IndexCastOp>();
+  auto limit = constantInt(cmp->getOperand(1));
+  if (!pid || pid->getOperand(0) != loop.getInductionVar() ||
+      !pid->getResult(0).getType().isInteger(32) || !limit || *limit < *ub)
+    return false;
+  return true;
+}
+
 static bool validateGather(tts::GatherOp gather, func::FuncOp func,
                            Block &entry, GatherPlan &plan) {
+  // Preserve the existing unmasked pointwise forall gather path.
+  // Sequential row gathers can observe writes through another pointer;
+  // require an explicit disjoint-buffer contract for that new path.
+  auto loop = gather->getParentOfType<scf::ForOp>();
+  if (gather->getBlock() != &entry) {
+    auto forall = gather->getParentOfType<scf::ForallOp>();
+    bool legacyPointwise = forall && !gather.getMask() &&
+        gather->getParentOp() == forall.getOperation() &&
+        forall->getBlock() == &entry;
+    bool guardedRow = loop && gather->getBlock() == loop.getBody() &&
+        loop->getBlock() == &entry &&
+        func->getAttrOfType<UnitAttr>("tts.assume_disjoint_args");
+    if (!legacyPointwise && !guardedRow)
+      return false;
+  }
   auto base = dyn_cast<BlockArgument>(gather.getPtr());
   if (!base || base.getOwner() != &entry)
     return false;
@@ -129,16 +177,21 @@ static bool validateGather(tts::GatherOp gather, func::FuncOp func,
   auto offsetElement = offsets.getElementType();
   if (!isa<IntegerType, IndexType>(offsetElement))
     return false;
+  bool dropMask = false;
   if (Value mask = gather.getMask()) {
     auto maskTy = dyn_cast<RankedTensorType>(mask.getType());
     Value other = gather.getOther();
     if (!maskTy || !sameShape(result, maskTy) ||
-        !maskTy.getElementType().isInteger(1) || !other ||
-        other.getType() != result.getElementType())
-      return false;
+        !maskTy.getElementType().isInteger(1)) return false;
+    if (other) {
+      if (other.getType() != result.getElementType()) return false;
+    } else {
+      if (!isProvenTrueRowMask(gather, loop)) return false;
+      dropMask = true;
+    }
   }
   // A default on an unmasked gather is harmless but not needed.
-  plan = {gather, base, *parent, result};
+  plan = {gather, base, *parent, result, dropMask};
   return true;
 }
 
@@ -149,7 +202,7 @@ static Value lowerGather(OpBuilder &builder, const GatherPlan &plan,
   Location loc = gather.getLoc();
 
   Value offsets = gather.getOffset();
-  Value mask = gather.getMask();
+  Value mask = plan.dropProvenTrueMask ? Value() : gather.getMask();
   Value other = gather.getOther();
 
   auto offsetsTy = cast<RankedTensorType>(offsets.getType());

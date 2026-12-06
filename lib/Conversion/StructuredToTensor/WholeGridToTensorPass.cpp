@@ -13,6 +13,9 @@
 
 #include "triton-shared/Conversion/StructuredToTensor/WholeGridToTensor.h"
 
+#include "triton-shared/Dialect/TritonStructured/IR/TritonStructuredDialect.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
+#include "triton/Dialect/Triton/IR/Types.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
@@ -28,6 +31,9 @@
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassRegistry.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/APInt.h"
+#include <vector>
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/STLExtras.h"
 
@@ -1428,6 +1434,356 @@ struct Analysis {
 };
 } // namespace row_recovery
 
+// Bounded static-index recovery for full-cover rank-one fusion kernels.
+// This is an exhaustive proof over a fixed grid, not symbolic alias analysis.
+// Reject dynamic offsets, partial/overlapping writes and unknown effects.
+namespace static_fusion {
+using Indices = std::vector<int64_t>;
+struct Read {
+  unsigned arg;
+  Indices index, mask;
+};
+struct Write {
+  Value value;
+  // Empty shape denotes an identity write; otherwise [M,H,C] -> [H,M,C].
+  SmallVector<int64_t> shape;
+};
+struct Analysis {
+  triton::FuncOp func;
+  Block *entry = nullptr;
+  int64_t total = 0, tile = 0, grid = 0;
+  SmallVector<RankedTensorType> parents;
+  llvm::DenseMap<Value, Indices> ints;
+  llvm::DenseMap<Value, Read> reads;
+  llvm::DenseMap<Value, Read> pointers;
+  llvm::DenseMap<unsigned, Write> writes;
+  llvm::DenseMap<Value, Value> lifted;
+  llvm::DenseSet<Value> floats;
+  SmallVector<Operation *> order;
+  bool startedWrite = false;
+
+  explicit Analysis(triton::FuncOp f) : func(f) {}
+  static bool fit32(int64_t x) {
+    return x >= std::numeric_limits<int32_t>::min() &&
+           x <= std::numeric_limits<int32_t>::max();
+  }
+  static bool integerAttrs(Operation &op) {
+    if (auto a=dyn_cast<arith::AddIOp>(&op))
+      return a.getOverflowFlags()==arith::IntegerOverflowFlags::none;
+    if (auto m=dyn_cast<arith::MulIOp>(&op))
+      return m.getOverflowFlags()==arith::IntegerOverflowFlags::none;
+    return row_recovery::defaultAttrs(op);
+  }
+  bool tileType(Value v) {
+    auto t = dyn_cast<RankedTensorType>(v.getType());
+    return t && t.getRank() == 1 && t.getDimSize(0) == tile &&
+           !t.getEncoding();
+  }
+  const Indices *index(Value v) {
+    auto it = ints.find(v);
+    return it == ints.end() ? nullptr : &it->second;
+  }
+  std::optional<unsigned> argNumber(Value v) {
+    auto a = dyn_cast<BlockArgument>(v);
+    if (!a || a.getOwner() != entry || a.getArgNumber() >= parents.size())
+      return std::nullopt;
+    return a.getArgNumber();
+  }
+  bool recordRead(Value v, Read r) {
+    if (startedWrite || r.arg >= 3 || !tileType(v) ||
+        cast<RankedTensorType>(v.getType()).getElementType() != parents[r.arg].getElementType() ||
+        r.index.size() != static_cast<size_t>(total)) return false;
+    for (int64_t i = 0; i < total; ++i) {
+      if (!r.mask.empty() && !r.mask[i]) { r.index[i] = 0; continue; }
+      if (r.index[i] < 0 || r.index[i] >= parents[r.arg].getDimSize(0)) return false;
+    }
+    reads.try_emplace(v, std::move(r)); floats.insert(v);
+    order.push_back(v.getDefiningOp()); return true;
+  }
+  bool recordWrite(Value v, unsigned a, const Indices &idx) {
+    if (a < 3 || a >= 5 || writes.count(a) || !floats.count(v) ||
+        !tileType(v) || cast<RankedTensorType>(v.getType()).getElementType() != parents[a].getElementType() ||
+        idx.size() != static_cast<size_t>(total) || parents[a].getDimSize(0) != total) return false;
+    startedWrite = true;
+    std::vector<bool> seen(total, false);
+    bool identity = true;
+    for (int64_t i = 0; i < total; ++i) {
+      int64_t j = idx[i];
+      if (j < 0 || j >= total || seen[j]) return false;
+      seen[j] = true; identity &= i == j;
+    }
+    Write w{v, {}};
+    if (!identity) {
+      auto dims = dyn_cast_or_null<DenseI64ArrayAttr>(func.getArgAttr(a, "tts.logical_shape"));
+      if (!dims || dims.size() != 4 || dims[0] != 1) return false;
+      int64_t h = dims[1], m = dims[2], c = dims[3];
+      if (h <= 0 || m <= 0 || c <= 0 || c > total || h > total/c ||
+          total % (h*c) || m != total/(h*c)) return false;
+      for (int64_t i = 0; i < total; ++i)
+        if (idx[i] != (i/c % h)*m*c + (i/(h*c))*c + i%c) return false;
+      w.shape = {m,h,c};
+    }
+    writes.try_emplace(a, std::move(w)); return true;
+  }
+  bool analyzeGeneric(linalg::GenericOp g) {
+    if (g->getNumResults() != 1 || !tileType(g->getResult(0))) return false;
+    Value v = g->getResult(0);
+    unsigned n = g.getNumDpsInputs();
+    if (!row_recovery::generic(v,n) || n > 3) return false;
+    Block &b = g->getRegion(0).front();
+    Type dst = cast<RankedTensorType>(v.getType()).getElementType();
+    if (!n) {
+      if (!dst.isInteger(32) || std::distance(b.begin(),b.end()) != 3) return false;
+      auto i = dyn_cast<linalg::IndexOp>(&b.front());
+      auto c = dyn_cast<arith::IndexCastOp>(&*std::next(b.begin()));
+      if (!i || i.getDim() != 0 || !c || c->getOperand(0) != i.getResult() ||
+          row_recovery::yielded(b) != c.getResult()) return false;
+      Indices out(total);
+      for (int64_t j=0;j<total;++j) out[j]=j%tile;
+      ints.try_emplace(v,std::move(out)); return true;
+    }
+    if (std::distance(b.begin(),b.end()) != 2) return false;
+    Operation &s = b.front();
+    StringRef name = s.getName().getStringRef();
+    if (s.getNumResults()!=1 || s.getNumRegions() ||
+        row_recovery::yielded(b)!=s.getResult(0)) return false;
+    SmallVector<Value> args;
+    for (Value x:s.getOperands()) {
+      auto a=dyn_cast<BlockArgument>(x);
+      if (!a || a.getOwner()!=&b || a.getArgNumber()>=n) return false;
+      args.push_back(g->getOperand(a.getArgNumber()));
+    }
+    if (isa<IntegerType>(dst)) {
+      for (Value x:args) if (!index(x)) return false;
+      Indices out(total);
+      if (name=="arith.extsi" && args.size()==1 && dst.isInteger(64) &&
+          s.getOperand(0).getType().isInteger(32) && row_recovery::defaultAttrs(s)) {
+        out=*index(args[0]);
+      } else if (auto cmp=dyn_cast<arith::CmpIOp>(&s)) {
+        if (args.size()!=2 || !dst.isInteger(1) || !s.getOperand(0).getType().isInteger(64)) return false;
+        auto pred=cmp.getPredicate();
+        if (pred!=arith::CmpIPredicate::slt && pred!=arith::CmpIPredicate::sge) return false;
+        for (int64_t j=0;j<total;++j) {
+          auto a=(*index(args[0]))[j], z=(*index(args[1]))[j];
+          out[j]=pred==arith::CmpIPredicate::slt ? a<z : a>=z;
+        }
+      } else {
+        if (!dst.isInteger(32) || args.size()!=2 || !integerAttrs(s)) return false;
+        for (int64_t j=0;j<total;++j) {
+          int64_t a=(*index(args[0]))[j], z=(*index(args[1]))[j], r;
+          if (!fit32(a) || !fit32(z)) return false;
+          if (name=="arith.addi") r=a+z;
+          else if (name=="arith.muli") r=a*z;
+          else if (name=="arith.divsi" || name=="arith.remsi") {
+            if (!z || (a==std::numeric_limits<int32_t>::min() && z==-1)) return false;
+            r=name=="arith.divsi" ? a/z : a%z;
+          } else return false;
+          if (!fit32(r)) return false;
+          out[j]=r;
+        }
+      }
+      ints.try_emplace(v,std::move(out)); return true;
+    }
+    if (!isa<FloatType>(dst) || !row_recovery::defaultAttrs(s)) return false;
+    bool unary=name=="arith.extf" || name=="arith.truncf" || name=="arith.negf" ||
+               name=="math.sin" || name=="math.cos" || name=="arith.sitofp";
+    bool binary=name=="arith.addf" || name=="arith.mulf";
+    bool select=name=="arith.select";
+    if ((!unary && !binary && !select) || args.size()!=(unary?1u:binary?2u:3u)) return false;
+    for (unsigned i=0;i<args.size();++i) {
+      if ((name=="arith.sitofp") || (select && i==0)) {
+        if (!index(args[i])) return false;
+      } else if (!floats.count(args[i])) return false;
+    }
+    // Also require every DPS input (even unused ones) to be materializable.
+    for (unsigned i=0;i<n;++i)
+      if (!index(g->getOperand(i)) && !floats.count(g->getOperand(i))) return false;
+    floats.insert(v); order.push_back(g.getOperation()); return true;
+  }
+  bool preflight() {
+    if (!func->getAttrOfType<UnitAttr>("tts.assume_disjoint_args") ||
+        !llvm::hasSingleElement(func.getBody()) || func.getFunctionType().getNumResults()) return false;
+    entry=&func.getBody().front();
+    // Restricted ABI: 3 read-only flat pointers, 2 fully overwritten flat
+    // outputs, and one unused scalar launch argument. No name matching.
+    if (std::distance(entry->begin(), entry->end()) > 256 || entry->getNumArguments()!=6 || !entry->getArgument(5).getType().isInteger(32) ||
+        !entry->getArgument(5).use_empty()) return false;
+    for (unsigned i=0;i<5;++i) {
+      auto p=dyn_cast<triton::PointerType>(entry->getArgument(i).getType());
+      auto dims=dyn_cast_or_null<DenseI64ArrayAttr>(func.getArgAttr(i,"tts.parent_shape"));
+      auto strides=dyn_cast_or_null<DenseI64ArrayAttr>(func.getArgAttr(i,"tts.parent_strides"));
+      if (!p || !isa<FloatType>(p.getPointeeType()) || !dims || dims.size()!=1 ||
+          dims[0]<=0 || dims[0]>262144 || !strides || strides.size()!=1 || strides[0]!=1) return false;
+      parents.push_back(RankedTensorType::get({dims[0]},p.getPointeeType()));
+    }
+    total=parents[3].getDimSize(0);
+    auto g=func->getAttrOfType<DenseI64ArrayAttr>("tts.grid");
+    if (!g || g.size()!=3 || g[0]<=0 || g[1]!=1 || g[2]!=1 ||
+        total%g[0] || parents[4].getDimSize(0)!=total) return false;
+    grid=g[0]; tile=total/grid;
+    unsigned pids=0;
+    for (Operation &op:*entry) {
+      if (auto c=dyn_cast<arith::ConstantOp>(&op)) {
+        if (auto a=dyn_cast<IntegerAttr>(c.getValue())) {
+          if (a.getValue().getBitWidth()>64) return false;
+          ints.try_emplace(c.getResult(),Indices(total,a.getInt()));
+        } else if (!isa<FloatAttr>(c.getValue())) return false;
+      } else if (auto p=dyn_cast<triton::GetProgramIdOp>(&op)) {
+        if (++pids!=1 || static_cast<unsigned>(p.getAxis())!=0 || !p.getResult().getType().isInteger(32)) return false;
+        Indices out(total); for (int64_t j=0;j<total;++j) out[j]=j/tile;
+        ints.try_emplace(p.getResult(),std::move(out));
+      } else if (auto m=dyn_cast<arith::MulIOp>(&op)) {
+        auto a=index(m->getOperand(0)), b=index(m->getOperand(1));
+        if (!a || !b || !m.getResult().getType().isInteger(32) || !integerAttrs(op)) return false;
+        Indices out(total);
+        for (int64_t j=0;j<total;++j) {
+          if (!fit32((*a)[j]) || !fit32((*b)[j])) return false;
+          out[j]=(*a)[j]*(*b)[j]; if (!fit32(out[j])) return false;
+        }
+        ints.try_emplace(m.getResult(),std::move(out));
+      } else if (auto c=dyn_cast<arith::IndexCastOp>(&op)) {
+        auto a=index(c->getOperand(0));
+        if (!a || !c->getOperand(0).getType().isInteger(32) || !c.getResult().getType().isIndex()) return false;
+        ints.try_emplace(c.getResult(),*a);
+      } else if (auto e=dyn_cast<tensor::EmptyOp>(&op)) {
+        if (!tileType(e.getResult()) || e->getNumOperands()) return false;
+      } else if (auto f=dyn_cast<linalg::FillOp>(&op)) {
+        auto a=index(f->getOperand(0));
+        if (f->getNumOperands()!=2 || f->getNumResults()!=1 || !a || !tileType(f->getResult(0)) ||
+            !isa<IntegerType>(f->getOperand(0).getType())) return false;
+        ints.try_emplace(f->getResult(0),*a);
+      } else if (auto gen=dyn_cast<linalg::GenericOp>(&op)) {
+        if (!analyzeGeneric(gen)) return false;
+      } else if (auto p=dyn_cast<tts::MakeTensorPtrOp>(&op)) {
+        auto a=argNumber(p->getOperand(0));
+        auto sizes=p.getMixedSizes(), strides=p.getMixedStrides(), off=p.getMixedOffsets(), shape=p.getMixedShape();
+        if (!a || sizes.size()!=1 || strides.size()!=1 || off.size()!=1 || shape.size()!=1 ||
+            !p.getOrder().empty() || staticInt(sizes[0])!=tile || staticInt(strides[0])!=1) return false;
+        auto period=staticInt(shape[0]); auto base=dyn_cast<Value>(off[0]);
+        const auto *offset=base?index(base):nullptr;
+        if (!period || !offset || *period<0 || (*period && (*period!=parents[*a].getDimSize(0) || tile%*period))) return false;
+        Read r{*a,Indices(total),{}};
+        for (int64_t j=0;j<total;++j) {
+          if ((*offset)[j]!=(j/tile)*tile) return false;
+          r.index[j]=*period?j%*period:j;
+        }
+        pointers.try_emplace(p->getResult(0),std::move(r));
+      } else if (auto l=dyn_cast<tts::LoadOp>(&op)) {
+        auto p=pointers.find(l->getOperand(0));
+        if (l.hasMask() || l.getOther() || p==pointers.end() || !recordRead(l.getResult(),p->second)) return false;
+      } else if (auto l=dyn_cast<tts::GatherOp>(&op)) {
+        auto a=argNumber(l.getPtr()); auto idx=index(l.getOffset());
+        if (!a || !idx || !tileType(l.getOffset()) ||
+            !cast<RankedTensorType>(l.getOffset().getType()).getElementType().isInteger(32)) return false;
+        Read r{*a,*idx,{}};
+        if (Value mask=l.getMask()) {
+          auto m=index(mask);
+          if (!m || !tileType(mask) || !cast<RankedTensorType>(mask.getType()).getElementType().isInteger(1) || !l.getOther() || !row_recovery::zero(l.getOther())) return false;
+          r.mask=*m;
+        } else if (l.getOther()) return false;
+        if (!recordRead(l.getResult(),std::move(r))) return false;
+      } else if (auto s=dyn_cast<tts::StoreOp>(&op)) {
+        auto p=pointers.find(s->getOperand(0));
+        if (s.hasMask() || p==pointers.end() || !recordWrite(s.getValue(),p->second.arg,p->second.index)) return false;
+      } else if (isa<tts::ScatterOp>(&op)) {
+        // The restricted unmasked scatter has exactly one base, integer
+        // offset tensor and FP value tensor. Do not accept optional masks.
+        if (op.getNumOperands()!=3 || op.getNumResults()) return false;
+        std::optional<unsigned> a; const Indices *idx=nullptr; Value data;
+        for (Value x:op.getOperands()) {
+          if (auto k=argNumber(x)) { if(a) return false; a=k; }
+          else if (auto k=index(x)) { if(idx || !tileType(x) || !cast<RankedTensorType>(x.getType()).getElementType().isInteger(32)) return false; idx=k; }
+          else if (floats.count(x)) { if(data) return false; data=x; }
+          else return false;
+        }
+        if (!a || !idx || !data || !recordWrite(data,*a,*idx)) return false;
+      } else if (isa<triton::ReturnOp>(&op)) {
+        if (op.getNumOperands() || &op!=entry->getTerminator()) return false;
+      } else return false;
+    }
+    return pids==1 && writes.count(3) && writes.count(4);
+  }
+  Value constant(OpBuilder &b, Location loc, ArrayRef<int64_t> dims, Type elem, const Indices &data) {
+    auto ty=RankedTensorType::get(dims,elem);
+    unsigned bits=cast<IntegerType>(elem).getWidth();
+    std::vector<llvm::APInt> values; values.reserve(data.size());
+    for (int64_t x:data) values.emplace_back(bits,static_cast<uint64_t>(x));
+    return arith::ConstantOp::create(b,loc,ty,DenseIntElementsAttr::get(ty,ArrayRef<llvm::APInt>(values))).getResult();
+  }
+  Value liftValue(OpBuilder &b, Location loc, Value old) {
+    if (Value v=lifted.lookup(old)) return v;
+    auto t=cast<RankedTensorType>(old.getType());
+    Value v=constant(b,loc,{total},t.getElementType(),*index(old));
+    lifted.try_emplace(old,v); return v;
+  }
+  Value emitRead(OpBuilder &b, Location loc, const Read &r, Value input) {
+    Type elem=parents[r.arg].getElementType();
+    auto wide=RankedTensorType::get({total},elem);
+    bool identity=parents[r.arg].getDimSize(0)==total, repeated=r.mask.empty();
+    int64_t period=parents[r.arg].getDimSize(0);
+    repeated &= total%period==0;
+    for (int64_t i=0;i<total;++i) { identity &= r.index[i]==i; repeated &= r.index[i]==i%period; }
+    Value result;
+    if (identity) result=input;
+    else if (repeated) {
+      Value init=tensor::EmptyOp::create(b,loc,ArrayRef<int64_t>{total/period,period},elem).getResult();
+      Value broad=linalg::BroadcastOp::create(b,loc,input,init,ArrayRef<int64_t>{0})->getResult(0);
+      result=tensor::CollapseShapeOp::create(b,loc,wide,broad,SmallVector<ReassociationIndices>{{0,1}}).getResult();
+    } else {
+      Value coord=constant(b,loc,{total,1},b.getI32Type(),r.index);
+      OperationState state(loc,"tensor.gather"); state.addOperands({input,coord});
+      state.addTypes(wide); state.addAttribute("gather_dims",b.getDenseI64ArrayAttr({0}));
+      result=b.create(state)->getResult(0);
+    }
+    if (!r.mask.empty()) {
+      Value mask=constant(b,loc,{total},b.getI1Type(),r.mask);
+      Value zero=arith::ConstantOp::create(b,loc,wide,DenseElementsAttr::get(wide,b.getFloatAttr(elem,0.0))).getResult();
+      result=arith::SelectOp::create(b,loc,mask,result,zero).getResult();
+    }
+    return result;
+  }
+  bool run() {
+    if (!preflight()) return false;
+    OpBuilder b(func); Location loc=func.getLoc();
+    SmallVector<Type> inputs(parents.begin(),parents.end()); inputs.push_back(b.getI32Type());
+    SmallVector<Type> outputs{parents[3],parents[4]};
+    auto newFunc=func::FuncOp::create(b,loc,func->getAttrOfType<StringAttr>("sym_name").getValue(),b.getFunctionType(inputs,outputs));
+    for (StringRef key:{"sym_visibility","arg_attrs","tts.grid","tts.assume_disjoint_args"})
+      if (auto a=func->getAttr(key)) newFunc->setAttr(key,a);
+    newFunc->setAttr("tts.output_args",b.getDenseI64ArrayAttr({3,4}));
+    newFunc->setAttr("tts.static_fusion_recovered",b.getUnitAttr());
+    Block *body=newFunc.addEntryBlock(); b.setInsertionPointToStart(body);
+    for (Operation *op:order) {
+      Value old=op->getResult(0); auto it=reads.find(old);
+      if (it!=reads.end()) {
+        lifted[old]=emitRead(b,loc,it->second,body->getArgument(it->second.arg)); continue;
+      }
+      auto gen=cast<linalg::GenericOp>(op);
+      Type elem=cast<RankedTensorType>(old.getType()).getElementType();
+      auto ty=RankedTensorType::get({total},elem);
+      SmallVector<Value> operands;
+      for (unsigned i=0;i<gen.getNumDpsInputs();++i) operands.push_back(liftValue(b,loc,op->getOperand(i)));
+      operands.push_back(tensor::EmptyOp::create(b,loc,ArrayRef<int64_t>{total},elem).getResult());
+      Operation *copy=b.clone(*op); copy->setOperands(operands); copy->getResult(0).setType(ty);
+      lifted[old]=copy->getResult(0);
+    }
+    SmallVector<Value> results;
+    for (unsigned a:{3u,4u}) {
+      const Write &w=writes.find(a)->second; Value v=lifted.lookup(w.value);
+      if (!w.shape.empty()) {
+        auto m=w.shape[0],h=w.shape[1],c=w.shape[2]; Type elem=parents[a].getElementType();
+        Value expanded=tensor::ExpandShapeOp::create(b,loc,RankedTensorType::get({m,h,c},elem),v,SmallVector<ReassociationIndices>{{0,1,2}}).getResult();
+        Value init=tensor::EmptyOp::create(b,loc,ArrayRef<int64_t>{h,m,c},elem).getResult();
+        Value trans=linalg::TransposeOp::create(b,loc,expanded,init,ArrayRef<int64_t>{1,0,2})->getResult(0);
+        v=tensor::CollapseShapeOp::create(b,loc,parents[a],trans,SmallVector<ReassociationIndices>{{0,1,2}}).getResult();
+      }
+      results.push_back(v);
+    }
+    func::ReturnOp::create(b,loc,results); func.erase(); return true;
+  }
+};
+} // namespace static_fusion
+
 class WholeGridToTensorPass final
     : public PassWrapper<WholeGridToTensorPass, OperationPass<ModuleOp>> {
 public:
@@ -1444,6 +1800,12 @@ public:
                     tensor::TensorDialect>();
   }
   void runOnOperation() override {
+    // Only a single top-level kernel is allowed: changing its ABI must not
+    // invalidate in-module call sites.
+    if (llvm::hasSingleElement(getOperation().getBody()->getOperations())) {
+      if (auto f = dyn_cast<triton::FuncOp>(&getOperation().getBody()->front()))
+        static_fusion::Analysis(f).run();
+    }
     SmallVector<scf::ForallOp> worklist;
     getOperation().walk([&](scf::ForallOp forall) {
       worklist.push_back(forall);

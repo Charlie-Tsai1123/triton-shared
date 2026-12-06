@@ -172,18 +172,42 @@ public:
       }
 
       auto returnOp = dyn_cast<func::ReturnOp>(entry.getTerminator());
-      if (!returnOp || returnOp->getNumOperands() != 1 ||
-          !isa<RankedTensorType>(returnOp.getOperand(0).getType())) {
-        func.emitError("ArgToTensor expects one updated tensor return");
+      if (!returnOp || returnOp->getNumOperands() == 0 ||
+          func.getFunctionType().getNumResults() != returnOp->getNumOperands()) {
+        func.emitError("ArgToTensor expects consistent tensor returns");
         signalPassFailure();
         return;
       }
-      if (func.getFunctionType().getNumResults() != 1 ||
-          func.getFunctionType().getResult(0) !=
-              returnOp.getOperand(0).getType()) {
-        func.emitError("inconsistent provisional output tensor type");
-        signalPassFailure();
-        return;
+      for (unsigned i = 0; i < returnOp->getNumOperands(); ++i) {
+        Type ty = returnOp->getOperand(i).getType();
+        if (!isa<RankedTensorType>(ty) || func.getFunctionType().getResult(i) != ty) {
+          func.emitError("inconsistent provisional output tensor type");
+          signalPassFailure();
+          return;
+        }
+      }
+      if (returnOp->getNumOperands() > 1) {
+        auto map = func->getAttrOfType<DenseI64ArrayAttr>("tts.output_args");
+        if (!func->getAttrOfType<UnitAttr>("tts.assume_disjoint_args") || !map ||
+            map.size() != returnOp->getNumOperands()) {
+          func.emitError("missing multi-output ABI contract");
+          signalPassFailure();
+          return;
+        }
+        int64_t prev = -1;
+        for (unsigned i = 0; i < map.size(); ++i) {
+          int64_t arg = map[i];
+          if (arg <= prev || arg < 0 || arg >= entry.getNumArguments() ||
+              !llvm::any_of(changes, [&](const ABIArgument &info) {
+                return info.original.getArgNumber() == static_cast<unsigned>(arg) &&
+                       info.targetType == returnOp->getOperand(i).getType();
+              })) {
+            func.emitError("invalid multi-output argument mapping");
+            signalPassFailure();
+            return;
+          }
+          prev = arg;
+        }
       }
 
       // Type change + SSA substitution. Each bridge is eliminated, not

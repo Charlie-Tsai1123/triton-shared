@@ -30,6 +30,7 @@
 
 
 #include <optional>
+#include <limits>
 
 #define DEBUG_TYPE "structured-to-tensor"
 
@@ -48,6 +49,9 @@ namespace {
 
 static constexpr StringLiteral kParentShapeAttr = "tts.parent_shape";
 static constexpr StringLiteral kGridAttr = "tts.grid";
+// Explicit caller contract, not inferred from distinct SSA pointer arguments.
+static constexpr StringLiteral kDisjointArgsAttr = "tts.assume_disjoint_args";
+static constexpr StringLiteral kOutputArgsAttr = "tts.output_args";
 // Contract with the subsequent ArgToTensor pass. These temporary markers
 // distinguish the intentional ABI bridges from unrelated unrealized casts.
 static constexpr StringLiteral kArgBridgeAttr = "tts.arg_to_tensor_bridge";
@@ -435,40 +439,37 @@ static LogicalResult lowerMaskedRowGridToFor(triton::FuncOp func) {
   }
   Block &entry = func.getBody().front();
   auto returnOp = dyn_cast<triton::ReturnOp>(entry.getTerminator());
-  if (!returnOp || returnOp->getNumOperands() != 1) {
-    func.emitError("masked row-tile grid lowering expects one tensor return");
+  if (!returnOp || returnOp->getNumOperands() == 0) {
+    func.emitError("masked row-tile grid lowering expects tensor returns");
     return failure();
   }
-
-  // The single masked store is represented by an scf.if yielding either
-  // tensor.insert_slice(source, original_output) or original_output unchanged.
-  auto storeIf = returnOp.getOperand(0).getDefiningOp<scf::IfOp>();
-  if (!storeIf || storeIf.getNumResults() != 1 ||
-      storeIf.getThenRegion().empty() || storeIf.getElseRegion().empty()) {
-    func.emitError("expected masked store to produce a one-result scf.if");
-    return failure();
-  }
-  auto thenYield = dyn_cast<scf::YieldOp>(
-      storeIf.getThenRegion().front().getTerminator());
-  auto elseYield = dyn_cast<scf::YieldOp>(
-      storeIf.getElseRegion().front().getTerminator());
-  if (!thenYield || !elseYield || thenYield.getNumOperands() != 1 ||
-      elseYield.getNumOperands() != 1) {
-    func.emitError("masked-store scf.if has unexpected yields");
-    return failure();
-  }
-  auto insert = thenYield.getOperand(0).getDefiningOp<tensor::InsertSliceOp>();
-  if (!insert || insert.getDest() != elseYield.getOperand(0)) {
-    func.emitError("masked-store branches must update/retain same parent tensor");
-    return failure();
-  }
-  Value outputParent = insert.getDest();
-  auto bridge = outputParent.getDefiningOp<UnrealizedConversionCastOp>();
-  if (!bridge || !bridge->hasAttr(kArgBridgeAttr) ||
-      bridge->getNumOperands() != 1 || bridge->getNumResults() != 1 ||
-      !isa<BlockArgument>(bridge->getOperand(0))) {
-    func.emitError("masked-store output must originate from ABI bridge");
-    return failure();
+  SmallVector<Value> outputParents;
+  SmallVector<scf::IfOp> storeIfs;
+  for (Value result : returnOp->getOperands()) {
+    auto storeIf = result.getDefiningOp<scf::IfOp>();
+    if (!storeIf || storeIf->getBlock() != &entry ||
+        storeIf->getNumResults() != 1 || storeIf.getThenRegion().empty() ||
+        storeIf.getElseRegion().empty()) {
+      func.emitError("expected each masked store to produce a one-result scf.if");
+      return failure();
+    }
+    auto thenYield = dyn_cast<scf::YieldOp>(storeIf.getThenRegion().front().getTerminator());
+    auto elseYield = dyn_cast<scf::YieldOp>(storeIf.getElseRegion().front().getTerminator());
+    if (!thenYield || !elseYield || thenYield.getNumOperands() != 1 ||
+        elseYield.getNumOperands() != 1) return failure();
+    auto insert = thenYield.getOperand(0).getDefiningOp<tensor::InsertSliceOp>();
+    if (!insert || insert.getDest() != elseYield.getOperand(0)) return failure();
+    Value parent = insert.getDest();
+    auto bridge = parent.getDefiningOp<UnrealizedConversionCastOp>();
+    if (!bridge || !bridge->hasAttr(kArgBridgeAttr) ||
+        bridge->getNumOperands() != 1 || bridge->getNumResults() != 1 ||
+        !isa<BlockArgument>(bridge->getOperand(0)) ||
+        llvm::is_contained(outputParents, parent)) {
+      func.emitError("masked-store outputs must have distinct ABI bridges");
+      return failure();
+    }
+    outputParents.push_back(parent);
+    storeIfs.push_back(storeIf);
   }
 
   SmallVector<triton::GetProgramIdOp> pids;
@@ -498,7 +499,9 @@ static LogicalResult lowerMaskedRowGridToFor(triton::FuncOp func) {
       break;
     }
   }
-  if (!firstLaunchOp || !firstLaunchOp->isBeforeInBlock(storeIf)) {
+  if (!firstLaunchOp || llvm::any_of(storeIfs, [&](scf::IfOp storeIf) {
+        return !firstLaunchOp->isBeforeInBlock(storeIf.getOperation());
+      })) {
     func.emitError("launch operation must precede the masked store");
     return failure();
   }
@@ -509,11 +512,10 @@ static LogicalResult lowerMaskedRowGridToFor(triton::FuncOp func) {
   Value upper = arith::ConstantIndexOp::create(builder, loc, grid[0]);
   Value one = arith::ConstantIndexOp::create(builder, loc, 1);
   auto loop = scf::ForOp::create(builder, loc, zero, upper, one,
-                                  ValueRange{outputParent});
+                                  ValueRange(outputParents));
   Block *body = loop.getBody();
-  Value carriedOutput = loop.getRegionIterArgs()[0];
   OpBuilder bodyBuilder = OpBuilder::atBlockBegin(body);
-  scf::YieldOp::create(bodyBuilder, loc, ValueRange{returnOp.getOperand(0)});
+  scf::YieldOp::create(bodyBuilder, loc, returnOp->getOperands());
   Operation *yieldOp = body->getTerminator();
 
   // Move the program's body into the loop, leaving only definitions that
@@ -528,10 +530,11 @@ static LogicalResult lowerMaskedRowGridToFor(triton::FuncOp func) {
   // Make all reads/writes through the output parent observe the previously
   // updated version from the preceding loop iteration. Do not rewrite the
   // scf.for init operand, which must remain the original parent tensor.
-  for (OpOperand &use : llvm::make_early_inc_range(outputParent.getUses())) {
-    if (loop->isProperAncestor(use.getOwner()))
-      use.set(carriedOutput);
-  }
+  for (unsigned i = 0; i < outputParents.size(); ++i)
+    for (OpOperand &use : llvm::make_early_inc_range(outputParents[i].getUses())) {
+      if (loop->isProperAncestor(use.getOwner()))
+        use.set(loop.getRegionIterArgs()[i]);
+    }
 
   for (auto pid : pids) {
     OpBuilder b(pid);
@@ -552,7 +555,7 @@ static LogicalResult lowerMaskedRowGridToFor(triton::FuncOp func) {
     num.getResult().replaceAllUsesWith(replacement);
     num.erase();
   }
-  returnOp->setOperand(0, loop.getResult(0));
+  returnOp->setOperands(loop->getResults());
   return success();
 }
 
@@ -1110,6 +1113,10 @@ public:
       // Supports unmasked rank-1 and a guarded masked row-tile case.
       // --------------------------------------------------------
       unsigned storeCount = 0;
+      SmallVector<tts::StoreOp> plannedStores;
+      SmallVector<tts::LoadOp> plannedLoads;
+      SmallVector<unsigned> outputArgs;
+      SmallVector<const TensorAccessInfo *> storeAccesses;
 
       for (TensorAccessInfo &access :
            accesses) {
@@ -1150,6 +1157,7 @@ public:
               supported = false;
               break;
             }
+            plannedLoads.push_back(load);
             continue;
           }
 
@@ -1171,6 +1179,9 @@ public:
               break;
             }
             ++storeCount;
+            plannedStores.push_back(store);
+            outputArgs.push_back(access.argNo);
+            storeAccesses.push_back(&access);
             continue;
           }
 
@@ -1182,10 +1193,66 @@ public:
           break;
       }
 
-      // Prototype: exactly one output store.
-      if (!supported ||
-          storeCount != 1)
+      if (!supported || storeCount == 0)
         continue;
+      // Preserve the old single-output path. For multiple outputs accept
+      // only independent row stores, with all reads preceding the stores.
+      // Pointer identity alone does not establish disjoint storage.
+      if (storeCount > 1) {
+        auto gridAttr = func->getAttrOfType<DenseI64ArrayAttr>(kGridAttr);
+        if (!func->getAttrOfType<UnitAttr>(kDisjointArgsAttr) || !gridAttr ||
+            gridAttr.size() != 3 || gridAttr[0] <= 0 || gridAttr[1] != 1 ||
+            gridAttr[2] != 1 || !llvm::hasSingleElement(func.getBody()))
+          continue;
+        const auto &first = *storeAccesses.front();
+        if (!first.maskedRowTile || first.rowWidth <= 0 ||
+            gridAttr[0] > std::numeric_limits<int32_t>::max() / first.rowWidth)
+          continue;
+        auto off = dyn_cast<Value>(first.offsets[0]);
+        auto castOp = off ? off.getDefiningOp<arith::IndexCastOp>() : arith::IndexCastOp();
+        auto mul = castOp ? castOp->getOperand(0).getDefiningOp<arith::MulIOp>() : arith::MulIOp();
+        auto pid = mul ? mul->getOperand(0).getDefiningOp<triton::GetProgramIdOp>() : triton::GetProgramIdOp();
+        if (!pid || static_cast<unsigned>(pid.getAxis()) != 0 ||
+            !mul->getResult(0).getType().isInteger(32) ||
+            getConstantIntValue(OpFoldResult(mul->getOperand(1))) != first.rowWidth)
+          continue;
+        for (unsigned i = 0; i < storeCount; ++i) {
+          const auto &a = *storeAccesses[i];
+          if (!a.maskedRowTile || a.rowWidth != first.rowWidth ||
+              a.blockWidth != first.blockWidth || a.offsets != first.offsets ||
+              plannedStores[i]->getBlock() != &entry ||
+              llvm::is_contained(ArrayRef<unsigned>(outputArgs).take_front(i), a.argNo)) {
+            supported = false;
+            break;
+          }
+          for (auto load : plannedLoads)
+            if (load->getBlock() != &entry || !load->isBeforeInBlock(plannedStores[i].getOperation()))
+              supported = false;
+        }
+        // No unresolved pointer users, nested/unknown memory operations,
+        // or cross-row reads through a written argument in this prototype.
+        for (BlockArgument arg : entry.getArguments())
+          if (isa<triton::PointerType>(arg.getType()))
+            for (Operation *user : arg.getUsers())
+              if (!isa<tts::MakeTensorPtrOp>(user)) supported = false;
+        for (const auto &a : accesses)
+          if (!a.maskedRowTile ||
+              (llvm::is_contained(outputArgs, a.argNo) &&
+               (a.offsets != first.offsets || a.rowWidth != first.rowWidth)))
+            supported = false;
+        func.walk([&](Operation *op) {
+          StringRef n = op->getName().getStringRef();
+          if (op == func.getOperation() || isa<tts::MakeTensorPtrOp, tts::LoadOp, tts::StoreOp,
+                                                 triton::GetProgramIdOp, triton::ReturnOp>(op) ||
+              n.starts_with("arith.") || n.starts_with("math.") ||
+              n == "tensor.empty" || n == "tensor.expand_shape" ||
+              n == "linalg.generic" || n == "linalg.fill" || n == "linalg.reduce" ||
+              n == "linalg.transpose" || n == "linalg.index" || n == "linalg.yield")
+            return;
+          supported = false;
+        });
+        if (!supported) continue;
+      }
 
       // --------------------------------------------------------
       // Phase 3:
@@ -1271,6 +1338,15 @@ public:
 
       if (!supported)
         continue;
+      if (storeCount > 1) {
+        auto grid = func->getAttrOfType<DenseI64ArrayAttr>(kGridAttr);
+        for (const auto *a : storeAccesses) {
+          auto type = *parentTypes[a->argNo];
+          if (type.getRank() != 1 || type.getDimSize(0) != grid[0] * a->rowWidth)
+            supported = false;
+        }
+        if (!supported) continue;
+      }
 
       // --------------------------------------------------------
       // Phase 4 (new split):
@@ -1323,7 +1399,7 @@ public:
       SmallVector<tts::StoreOp>
           storesToErase;
 
-      Value outputValue;
+      SmallVector<Value> outputsByArg(entry.getNumArguments());
 
       for (TensorAccessInfo &access :
            accesses) {
@@ -1382,12 +1458,12 @@ public:
                 signalPassFailure();
                 return;
               }
-              outputValue = *updated;
+              outputsByArg[access.argNo] = *updated;
             } else {
               auto inserted = tensor::InsertSliceOp::create(
                   builder, store.getLoc(), store.getValue(), tensorArg,
                   access.offsets, access.sizes, access.strides);
-              outputValue = inserted.getResult();
+              outputsByArg[access.argNo] = inserted.getResult();
             }
 
             storesToErase.push_back(store);
@@ -1395,9 +1471,15 @@ public:
         }
       }
 
-      if (!outputValue) {
-        signalPassFailure();
-        return;
+      // Deterministic ABI: return updated tensors in argument-index order.
+      llvm::sort(outputArgs);
+      SmallVector<Value> outputs;
+      for (unsigned argNo : outputArgs) {
+        if (!outputsByArg[argNo]) {
+          signalPassFailure();
+          return;
+        }
+        outputs.push_back(outputsByArg[argNo]);
       }
 
       for (auto load :
@@ -1431,8 +1513,12 @@ public:
           func.getFunctionType()
               .getResults());
 
-      resultTypes.push_back(
-          outputValue.getType());
+      for (Value output : outputs)
+        resultTypes.push_back(output.getType());
+      if (outputs.size() > 1) {
+        SmallVector<int64_t> indices(outputArgs.begin(), outputArgs.end());
+        func->setAttr(kOutputArgsAttr, builder.getDenseI64ArrayAttr(indices));
+      }
 
       func.setFunctionType(
           builder.getFunctionType(
@@ -1450,8 +1536,7 @@ public:
         return;
       }
 
-      returnOp->setOperands(
-          ValueRange{outputValue});
+      returnOp->setOperands(ValueRange(outputs));
 
       bool hasRowTile = llvm::any_of(accesses, [](const TensorAccessInfo &a) {
         return a.maskedRowTile;

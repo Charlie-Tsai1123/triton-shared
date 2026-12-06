@@ -20,6 +20,7 @@
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/AffineMap.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/IR/Matchers.h"
@@ -774,11 +775,13 @@ struct Analysis {
   Value iv, offset;
   llvm::DenseMap<Value, Value> carriedParents;
   int64_t rows = 0, width = 0, tile = 0, total = 0;
+  int64_t programs = 0, tileRows = 1;
+  Value rowBase;
   Block *entry = nullptr;
   // Interval proof on the *valid* lanes only. Every intermediate must fit
   // signed i32; unsupported arithmetic or undecidable guards reject the plan.
   std::optional<Bounds> range(Value v, Value a = {}, Value b = {}) {
-    if (v == iv) return Bounds{0, rows - 1};
+    if (v == iv) return Bounds{0, programs - 1};
     if (a && v == a) return Bounds{0, 0};
     if (b && v == b) return Bounds{0, width - 1};
     if (auto n = staticInt(OpFoldResult(v))) return Bounds{*n, *n};
@@ -821,9 +824,71 @@ struct Analysis {
   bool alwaysTrue(Value v, Value a = {}, Value b = {}) {
     auto r = range(v, a, b); return r && r->lo == 1 && r->hi == 1;
   }
+  // Full-width tiles have no column padding. A splatted row predicate
+  // is sufficient only when the interval proof makes it true everywhere.
+  static bool negativeInfinity(Value v) {
+    auto op = v.getDefiningOp<arith::ConstantOp>();
+    auto a = op ? dyn_cast<FloatAttr>(op.getValue()) : FloatAttr();
+    return a && a.getValue().isInfinity() && a.getValue().isNegative();
+  }
+  // Match the actual local iota, not just its tensor shape.
+  bool localIota(Value v, int64_t size) {
+    if (!integerTensor(v, {size}, 32)) return false;
+    auto g = generic(v, 0);
+    if (!g) return false;
+    Block &b = g->getRegion(0).front();
+    if (std::distance(b.begin(), b.end()) != 3) return false;
+    auto idx = dyn_cast<linalg::IndexOp>(&b.front());
+    auto castOp = dyn_cast<arith::IndexCastOp>(&*std::next(b.begin()));
+    return idx && idx.getDim() == 0 && castOp &&
+           castOp->getOperand(0) == idx->getResult(0) &&
+           castOp->getResult(0).getType().isInteger(32) &&
+           yielded(b) == castOp->getResult(0);
+  }
+  // Global row = pid * tileRows + local row. The product is bounded
+  // by total, so all i32 index arithmetic here is representable.
+  bool globalRow(Value v) {
+    if (!integerTensor(v, {tileRows, 1}, 32)) return false;
+    auto g = generic(v, 2);
+    if (!scalar(g, "arith.addi", {0, 1}, false) ||
+        fillScalar(g->getOperand(0)) != rowBase) return false;
+    auto *ex = def(g->getOperand(1), "tensor.expand_shape");
+    return ex && localIota(ex->getOperand(0), tileRows);
+  }
+  // Only accept the two exact rank-2 projected broadcast maps.
+  bool projectedBroadcast(Value v, bool row) {
+    auto g = generic(v, 1, false);
+    if (!g || !shape(v, {tileRows, width}) ||
+        !(row ? shape(g->getOperand(0), {tileRows, 1})
+              : shape(g->getOperand(0), {1, width}))) return false;
+    auto map = g.getIndexingMapsArray().front();
+    if (map.getNumDims() != 2 || map.getNumResults() != 2 || map.getNumSymbols()) return false;
+    auto *ctx = g->getContext();
+    AffineExpr zeroExpr = getAffineConstantExpr(0, ctx);
+    AffineExpr d0 = getAffineDimExpr(0, ctx), d1 = getAffineDimExpr(1, ctx);
+    if (map.getResult(0) != (row ? d0 : zeroExpr) ||
+        map.getResult(1) != (row ? zeroExpr : d1)) return false;
+    Block &b = g->getRegion(0).front();
+    return std::distance(b.begin(), b.end()) == 1 && yielded(b) == b.getArgument(0);
+  }
+  bool fullTileMask(Value v) {
+    if (!integerTensor(v, {tileRows, width}, 1) || !projectedBroadcast(v, true)) return false;
+    auto g = v.getDefiningOp<linalg::GenericOp>();
+    auto cmpOp = generic(g->getOperand(0), 2);
+    if (!scalar(cmpOp, "arith.cmpi", {0, 1}, false) ||
+        cast<arith::CmpIOp>(&cmpOp->getRegion(0).front().front()).getPredicate() != arith::CmpIPredicate::slt ||
+        !globalRow(cmpOp->getOperand(0))) return false;
+    Value bound = fillScalar(cmpOp->getOperand(1));
+    return bound && bound.getType().isInteger(32) && cst(bound, rows);
+  }
   // Match the column mask exactly: (iota < width) AND (pid < rows).
   bool mask(Value v) {
+    if (tileRows > 1) return fullTileMask(v);
     if (!shape(v, {1, tile})) return false;
+    if (tile == width) {
+      Value row = fillScalar(v);
+      if (row && row.getType().isInteger(1) && alwaysTrue(row)) return true;
+    }
     auto andOp = generic(v, 2);
     if (!scalar(andOp, "arith.andi", {0, 1})) return false;
     Value row = fillScalar(andOp->getOperand(1));
@@ -964,23 +1029,26 @@ struct Analysis {
     inputs = {embeddingTable, embeddingIds};
     return true;
   }
-  enum class K { Matrix, Weight, Fill, Generic, Reduce, Expand, Broadcast, Embedding };
+  enum class K { Matrix, Weight, Fill, Generic, Reduce, Expand, Broadcast, Embedding, RowIndex, ColumnIndex, RowPositions, Forward };
   struct Node { K kind; Value old; SmallVector<Value> inputs; SmallVector<int64_t> dims; };
   SmallVector<Node> nodes;
   llvm::DenseMap<Value, unsigned> seen;
   bool visit(Value v) {
     if (seen.count(v)) return true;
     auto ty = dyn_cast<RankedTensorType>(v.getType());
-    if (!ty || !ty.hasStaticShape() || ty.getEncoding() || !isa<FloatType>(ty.getElementType())) return false;
+    if (!ty || !ty.hasStaticShape() || ty.getEncoding()) return false;
+    Type elem = ty.getElementType();
+    if (!isa<FloatType>(elem) &&
+        !(tile == width && (elem.isInteger(1) || elem.isInteger(32) || elem.isInteger(64)))) return false;
     Operation *op = v.getDefiningOp();
     if (!op || op->getNumResults() != 1) return false;
     Node p{K::Generic, v, {}, {}};
-    if (shape(v, {1, tile})) p.dims = {rows, width};
-    else if (shape(v, {1, 1})) p.dims = {rows, 1};
-    else if (shape(v, {1})) p.dims = {rows};
+    if (shape(v, {tileRows, tile}) || (tileRows > 1 && shape(v, {1, width}))) p.dims = {rows, width};
+    else if (shape(v, {tileRows, 1})) p.dims = {rows, 1};
+    else if (shape(v, {tileRows})) p.dims = {rows};
     else return false;
     if (name(op) == "arith.select") {
-      if (!matchEmbedding(v, p.inputs)) return false;
+      if (tileRows != 1 || !matchEmbedding(v, p.inputs)) return false;
       p.kind = K::Embedding;
     } else if (name(op) == "tensor.generate") {
       if (!shape(v, {1, tile}) || op->getNumOperands() || !llvm::hasSingleElement(op->getRegion(0))) return false;
@@ -988,6 +1056,18 @@ struct Analysis {
       if (b.getNumArguments() != 2) return false;
       Value value = yielded(b);
       if (!value) return false;
+      // Unmasked read of a shared column vector (e.g. attention mask).
+      if (tile == width && std::distance(b.begin(), b.end()) == 2) {
+        auto read = dyn_cast<tensor::ExtractOp>(&b.front());
+        if (read && read->getNumOperands() == 2 && value == read->getResult(0) &&
+            entryArg(read->getOperand(0)) && shape(read->getOperand(0), {width}) &&
+            read->getOperand(1) == b.getArgument(1) &&
+            cast<RankedTensorType>(read->getOperand(0).getType()).getElementType() == elem) {
+          p.kind = K::Weight; p.inputs = {read->getOperand(0)};
+          seen.try_emplace(v, nodes.size()); nodes.push_back(std::move(p)); return true;
+        }
+      }
+      if (tileRows > 1) return false;
       auto branch = value.getDefiningOp<scf::IfOp>();
       if (!branch || branch->getNumResults() != 1 || !llvm::hasSingleElement(branch->getRegion(0)) ||
           !llvm::hasSingleElement(branch->getRegion(1))) return false;
@@ -1017,34 +1097,86 @@ struct Analysis {
       p.inputs = {src};
     } else if (name(op) == "linalg.fill") {
       Value s = fillScalar(v);
-      if (!s || !s.getDefiningOp<arith::ConstantOp>() || s.getType() != ty.getElementType()) return false;
-      p.kind = K::Fill; p.inputs = {s};
+      if (!s || s.getType() != elem) return false;
+      if (s.getDefiningOp<arith::ConstantOp>()) {
+        p.kind = K::Fill; p.inputs = {s};
+      } else {
+        // Query position = signed remainder of the nonnegative row IV.
+        auto *ext = def(s, "arith.extsi");
+        auto *rem = ext ? def(ext->getOperand(0), "arith.remsi") : nullptr;
+        auto *cast = rem ? def(rem->getOperand(0), "arith.index_cast") : nullptr;
+        if (tileRows != 1 || tile != width || !shape(v, {1, tile}) || !elem.isInteger(64) ||
+            !cast || cast->getOperand(0) != iv || !cast->getResult(0).getType().isInteger(32) ||
+            !cst(rem->getOperand(1), width) || !defaultAttrs(*ext) || !defaultAttrs(*rem)) return false;
+        p.kind = K::RowIndex;
+      }
     } else if (name(op) == "linalg.reduce") {
       // Match additive reduction over the transposed, explicitly zero-masked
       // row. Crop padding only after establishing the exact mask and zero.
-      if (!shape(v, {1}) || op->getNumOperands() != 2 || !llvm::hasSingleElement(op->getRegion(0))) return false;
+      if (!shape(v, {tileRows}) || op->getNumOperands() != 2 || !llvm::hasSingleElement(op->getRegion(0))) return false;
       auto dims = op->getAttrOfType<DenseI64ArrayAttr>("dimensions");
       if (!dims || dims.size() != 1 || dims[0] != 0) return false;
       Block &b = op->getRegion(0).front();
-      if (b.getNumArguments() != 2 || std::distance(b.begin(), b.end()) != 2 || name(&b.front()) != "arith.addf" ||
+      bool maxNum = name(&b.front()) == "arith.maxnumf";
+      if (b.getNumArguments() != 2 || std::distance(b.begin(), b.end()) != 2 ||
+          (name(&b.front()) != "arith.addf" && !(tile == width && maxNum)) ||
           !defaultAttrs(b.front()) || b.front().getOperand(0) != b.getArgument(0) || b.front().getOperand(1) != b.getArgument(1) ||
           yielded(b) != b.front().getResult(0)) return false;
       auto *tr = def(op->getOperand(0), "linalg.transpose");
-      if (!tr || !shape(op->getOperand(0), {tile, 1}) || !shape(tr->getOperand(0), {1, tile})) return false;
+      if (!tr || !shape(op->getOperand(0), {tile, tileRows}) || !shape(tr->getOperand(0), {tileRows, tile})) return false;
       auto perm = tr->getAttrOfType<DenseI64ArrayAttr>("permutation");
       if (!perm || perm.size() != 2 || perm[0] != 1 || perm[1] != 0) return false;
       auto sel = generic(tr->getOperand(0), 3);
       if (!scalar(sel, "arith.select", {0, 1, 2}) || !mask(sel->getOperand(0))) return false;
       Value pad = fillScalar(sel->getOperand(2)), init = fillScalar(op->getOperand(1));
-      if (!pad || !init || !zero(pad) || !zero(init)) return false;
+      if (!pad || !init || (maxNum ? (!negativeInfinity(pad) || !negativeInfinity(init))
+                                    : (!zero(pad) || !zero(init)))) return false;
       p.kind = K::Reduce; p.inputs = {sel->getOperand(1), op->getOperand(1)};
       for (auto x : p.inputs) if (!visit(x)) return false;
     } else if (name(op) == "tensor.expand_shape") {
-      if (!shape(v, {1, 1}) || !shape(op->getOperand(0), {1}) || !visit(op->getOperand(0))) return false;
-      p.kind = K::Expand; p.inputs = {op->getOperand(0)};
+      if (tileRows > 1 && shape(v, {tileRows, width})) {
+        auto slice = op->getOperand(0).getDefiningOp<tensor::ExtractSliceOp>();
+        if (!slice || !shape(slice->getResult(0), {tileRows * width}) ||
+            slice.getMixedOffsets().size() != 1 ||
+            dyn_cast<Value>(slice.getMixedOffsets()[0]) != offset ||
+            staticInt(slice.getMixedSizes()[0]) != tileRows * width ||
+            staticInt(slice.getMixedStrides()[0]) != 1) return false;
+        auto parent = carriedParents.find(slice.getSource());
+        if (parent == carriedParents.end() || !shape(parent->second, {total}) ||
+            !isa<BlockArgument>(parent->second) ||
+            cast<BlockArgument>(parent->second).getOwner() != entry ||
+            cast<RankedTensorType>(parent->second.getType()).getElementType() != elem) return false;
+        p.kind = K::Matrix; p.inputs = {parent->second};
+      } else if (tile == width && shape(v, {1, tile}) && elem.isInteger(32) &&
+          shape(op->getOperand(0), {tile})) {
+        auto iota = generic(op->getOperand(0), 0);
+        if (!iota) return false;
+        Block &b = iota->getRegion(0).front();
+        if (std::distance(b.begin(), b.end()) != 3) return false;
+        auto idx = dyn_cast<linalg::IndexOp>(&b.front());
+        auto cast = dyn_cast<arith::IndexCastOp>(&*std::next(b.begin()));
+        if (!idx || idx.getDim() != 0 || !cast || cast->getOperand(0) != idx->getResult(0) ||
+            !cast->getResult(0).getType().isInteger(32) || yielded(b) != cast->getResult(0)) return false;
+        p.kind = K::ColumnIndex;
+      } else {
+        if (!shape(v, {tileRows, 1}) || !shape(op->getOperand(0), {tileRows}) || !visit(op->getOperand(0))) return false;
+        p.kind = K::Expand; p.inputs = {op->getOperand(0)};
+      }
     } else if (auto g = dyn_cast<linalg::GenericOp>(op)) {
       unsigned n = g.getNumDpsInputs();
-      if (n == 1 && shape(v, {1, tile}) && shape(g->getOperand(0), {1, 1})) {
+      if (tileRows > 1 && n == 2 && integerTensor(v, {tileRows, 1}, 32) &&
+          scalar(g, "arith.remsi", {0, 1})) {
+        Value divisor = fillScalar(g->getOperand(1));
+        if (!globalRow(g->getOperand(0)) || !divisor || !divisor.getType().isInteger(32) ||
+            !cst(divisor, width)) return false;
+        p.kind = K::RowPositions;
+      } else if (tileRows > 1 && n == 1 && shape(v, {tileRows, width}) &&
+                 (shape(g->getOperand(0), {tileRows, 1}) || shape(g->getOperand(0), {1, width}))) {
+        bool row = shape(g->getOperand(0), {tileRows, 1});
+        if (!projectedBroadcast(v, row) || !visit(g->getOperand(0))) return false;
+        p.kind = row ? K::Broadcast : K::Forward;
+        p.inputs = {g->getOperand(0)};
+      } else if (tileRows == 1 && n == 1 && shape(v, {1, tile}) && shape(g->getOperand(0), {1, 1})) {
         auto bcast = generic(v, 1, false);
         if (!bcast) return false;
         auto map = bcast.getIndexingMapsArray().front();
@@ -1054,12 +1186,25 @@ struct Analysis {
         if (std::distance(b.begin(), b.end()) != 1 || yielded(b) != b.getArgument(0) || !visit(g->getOperand(0))) return false;
         p.kind = K::Broadcast; p.inputs = {g->getOperand(0)};
       } else {
-        if (n < 1 || n > 2 || !generic(v, n)) return false;
+        if (n < 1 || n > 3 || !generic(v, n)) return false;
         Block &b = g->getRegion(0).front();
         StringRef s = name(&b.front());
         bool unary = s == "arith.extf" || s == "arith.truncf" || s == "math.rsqrt" || s == "arith.negf" || s == "math.exp";
         bool binary = s == "arith.addf" || s == "arith.mulf" || s == "arith.divf" || s == "arith.subf";
-        if ((!unary && !binary) || n != (unary ? 1u : 2u) || !scalar(g, s, unary ? ArrayRef<unsigned>{0} : ArrayRef<unsigned>{0, 1})) return false;
+        if (tile == width && s == "arith.cmpi") {
+          if (n != 2 || !scalar(g, s, {0, 1}, false)) return false;
+          auto pred = cast<arith::CmpIOp>(&b.front()).getPredicate();
+          if (pred != arith::CmpIPredicate::sle && pred != arith::CmpIPredicate::ne) return false;
+        } else if (tile == width && s == "arith.select") {
+          if (n != 3 || !scalar(g, s, {0, 1, 2})) return false;
+        } else {
+          if (tile == width) {
+            unary |= s == "arith.extsi";
+            binary |= s == "arith.andi" && elem.isInteger(1);
+          }
+          if ((!unary && !binary) || n != (unary ? 1u : 2u) ||
+              !scalar(g, s, unary ? ArrayRef<unsigned>{0} : ArrayRef<unsigned>{0, 1})) return false;
+        }
         for (unsigned i = 0; i < n; ++i) {
           Value x = g->getOperand(i);
           if (!visit(x)) return false;
@@ -1075,7 +1220,7 @@ struct Analysis {
     auto r = staticInt(OpFoldResult(loop->getOperand(1)));
     auto fullTy = dyn_cast<RankedTensorType>(loop->getResult(0).getType());
     if (!r || *r <= 1 || !fullTy || !fullTy.hasStaticShape() || fullTy.getRank() != 1 || fullTy.getEncoding() || !isa<FloatType>(fullTy.getElementType())) return false;
-    rows = *r; total = fullTy.getDimSize(0);
+    programs = rows = *r; total = fullTy.getDimSize(0);
     if (total <= 0 || total > std::numeric_limits<int32_t>::max() || total % rows) return false;
     width = total / rows;
     auto func = loop->getParentOfType<func::FuncOp>();
@@ -1119,6 +1264,36 @@ struct Analysis {
       Value thisOffset = dyn_cast<Value>(insert.getMixedOffsets()[0]);
       if (!thisOffset || (offset && offset != thisOffset)) return false;
       offset = thisOffset;
+      // A full-width multi-row tile is flattened by collapse_shape before
+      // the store. Derive its geometry from that source, not kernel names.
+      if (auto collapse = insert.getSource().getDefiningOp<tensor::CollapseShapeOp>()) {
+        auto ty = dyn_cast<RankedTensorType>(collapse->getOperand(0).getType());
+        auto grid = func->getAttrOfType<DenseI64ArrayAttr>("tts.grid");
+        if (count != 1 || !func->getAttrOfType<UnitAttr>("tts.assume_disjoint_args")) return false;
+        auto parent = dyn_cast<BlockArgument>(loop->getOperand(3));
+        if (!parent || parent.getOwner() != entry || !grid || grid.size() != 3 ||
+            grid[0] != programs || grid[1] != 1 || grid[2] != 1 ||
+            !ty || !ty.hasStaticShape() || ty.getEncoding() || ty.getRank() != 2 ||
+            ty.getDimSize(0) <= 1 || ty.getDimSize(1) <= ty.getDimSize(0) ||
+            ty.getDimSize(1) != width / ty.getDimSize(0) || width % ty.getDimSize(0) ||
+            !shape(insert.getSource(), {width}) || ty.getElementType() != fullTy.getElementType()) return false;
+        tileRows = ty.getDimSize(0);
+        tile = ty.getDimSize(1);
+        width = tile;
+        rows = total / width;
+        auto *flatMul = def(offset, "arith.muli");
+        auto *toIndex = flatMul ? def(flatMul->getOperand(0), "arith.index_cast") : nullptr;
+        auto *base = toIndex ? def(toIndex->getOperand(0), "arith.muli") : nullptr;
+        auto *pid = base ? def(base->getOperand(0), "arith.index_cast") : nullptr;
+        if (!pid || pid->getOperand(0) != iv || !pid->getResult(0).getType().isInteger(32) ||
+            !base->getResult(0).getType().isInteger(32) || !cst(base->getOperand(1), tileRows) ||
+            !toIndex->getResult(0).getType().isIndex() || !offset.getType().isIndex() ||
+            !cst(flatMul->getOperand(1), width) ||
+            !alwaysTrue(branch->getOperand(0))) return false;
+        rowBase = base->getResult(0);
+        results.push_back(collapse->getOperand(0));
+        continue;
+      }
       auto *oc = def(offset, "arith.index_cast");
       auto *mul = oc ? def(oc->getOperand(0), "arith.muli") : nullptr;
       auto *pc = mul ? def(mul->getOperand(0), "arith.index_cast") : nullptr;
@@ -1130,13 +1305,16 @@ struct Analysis {
           staticInt(slice.getMixedStrides()[0]) != 1 || staticInt(slice.getMixedStrides()[1]) != 1) return false;
       Value result = slice.getSource();
       auto ty = dyn_cast<RankedTensorType>(result.getType());
-      if (!ty || ty.getRank() != 2 || !ty.hasStaticShape() || ty.getDimSize(0) != 1 || ty.getDimSize(1) <= width ||
+      if (!ty || ty.getRank() != 2 || !ty.hasStaticShape() || ty.getDimSize(0) != 1 || ty.getDimSize(1) < width ||
           ty.getElementType() != cast<RankedTensorType>(carried.getType()).getElementType() ||
           (tile && tile != ty.getDimSize(1))) return false;
       tile = ty.getDimSize(1);
       if (tile > std::numeric_limits<int32_t>::max()) return false;
       results.push_back(result);
     }
+    // The mask vector must not overlap the in-place score buffer.
+    // Keep this new full-width path conditional on the caller's alias guard.
+    if (tile == width && !func->getAttrOfType<UnitAttr>("tts.assume_disjoint_args")) return false;
     for (Value result : results)
       if (!visit(result) || nodes[seen.lookup(result)].dims != SmallVector<int64_t>{rows, width}) return false;
     // Reject any effects or operations outside the supported pure IR subset,
@@ -1147,12 +1325,14 @@ struct Analysis {
       if (op == embeddingAssert || op == embeddingAssertGeneric ||
           op == tokenGather || op == tableGather) return;
       if (embeddingAssert && (n == "arith.ori" || n == "arith.extsi")) return;
+      if (tile == width && (n == "arith.extsi" || n == "arith.remsi" || n == "arith.maxnumf")) return;
       if (n.starts_with("linalg.") && n != "linalg.yield" && n != "linalg.index") {
         if (op->getNumResults() == 0 || llvm::any_of(op->getOperands(), [](Value v) { return isa<BaseMemRefType>(v.getType()); })) { allowed = false; return; }
       }
       if (op == loop.getOperation() || n == "scf.if" || n == "scf.yield" ||
           n == "tensor.generate" || n == "tensor.yield" || n == "tensor.extract" ||
           n == "tensor.empty" || n == "tensor.expand_shape" || n == "tensor.extract_slice" || n == "tensor.insert_slice" ||
+          (tileRows > 1 && n == "tensor.collapse_shape") ||
           n == "linalg.generic" || n == "linalg.yield" || n == "linalg.fill" || n == "linalg.index" ||
           n == "linalg.transpose" || n == "linalg.reduce" || n == "math.rsqrt" ||
           n == "arith.constant" || n == "arith.index_cast" || n == "arith.cmpi" || n == "arith.muli" ||
@@ -1170,7 +1350,15 @@ struct Analysis {
       auto oldTy = cast<RankedTensorType>(p.old.getType());
       auto wide = RankedTensorType::get(p.dims, oldTy.getElementType());
       Value newValue;
-      if (p.kind == K::Embedding) {
+      if (p.kind == K::Forward) {
+        newValue = lifted.lookup(p.inputs[0]);
+      } else if (p.kind == K::RowPositions) {
+        SmallVector<Attribute> vals;
+        for (int64_t i = 0; i < rows; ++i)
+          vals.push_back(builder.getIntegerAttr(wide.getElementType(), i % width));
+        newValue = arith::ConstantOp::create(builder, loc, wide,
+                    DenseElementsAttr::get(wide, ArrayRef<Attribute>(vals))).getResult();
+      } else if (p.kind == K::Embedding) {
         auto tableTy = RankedTensorType::get({vocab, width}, wide.getElementType());
         auto indexTy = RankedTensorType::get({rows, 1}, builder.getI64Type());
         Value table = tensor::ExpandShapeOp::create(builder, loc, tableTy, p.inputs[0], groups).getResult();
@@ -1180,6 +1368,18 @@ struct Analysis {
         state.addTypes({wide});
         state.addAttribute("gather_dims", builder.getDenseI64ArrayAttr({0}));
         newValue = builder.create(state)->getResult(0);
+      } else if (p.kind == K::RowIndex || p.kind == K::ColumnIndex) {
+        bool row = p.kind == K::RowIndex;
+        int64_t size = row ? rows : width;
+        auto vecTy = RankedTensorType::get({size}, wide.getElementType());
+        SmallVector<Attribute> vals;
+        for (int64_t i = 0; i < size; ++i)
+          vals.push_back(builder.getIntegerAttr(wide.getElementType(), row ? i % width : i));
+        auto dense = DenseElementsAttr::get(vecTy, ArrayRef<Attribute>(vals));
+        Value vec = arith::ConstantOp::create(builder, loc, vecTy, dense).getResult();
+        Value init = tensor::EmptyOp::create(builder, loc, p.dims, wide.getElementType()).getResult();
+        newValue = linalg::BroadcastOp::create(builder, loc, vec, init,
+                    ArrayRef<int64_t>{row ? 1 : 0})->getResult(0);
       } else if (p.kind == K::Matrix) {
         newValue = tensor::ExpandShapeOp::create(builder, loc, wide, p.inputs[0], groups).getResult();
       } else if (p.kind == K::Expand) {
